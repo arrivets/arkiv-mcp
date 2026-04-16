@@ -4,9 +4,8 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that e
 
 ## Features
 
-- Query entities from Arkiv database chains (L3)
-- Supports rich filtering with predicates (eq, neq, gt, gte, lt, lte, and, or, not)
-- Filter by owner, creator, block number
+- Query entities from Arkiv database chains using a SQL-like filter expression
+- Full `arkiv_query` syntax: comparisons, logical operators, glob matching, synthetic attributes
 - Pagination support with cursor
 - Configurable return fields (attributes, metadata, payload)
 - Defaults to Kaolin testnet
@@ -14,13 +13,8 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that e
 ## Installation
 
 ```bash
-# Navigate to arkiv-mcp directory
 cd arkiv-mcp
-
-# Install dependencies
 npm install
-
-# Build the project
 npm run build
 
 # Or use tsx for development
@@ -46,8 +40,7 @@ npm run dev -- --node-url https://your-arkiv-node.rpc
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| `ARKIV_PRIVATE_KEY` | Private key (for future write operations) | No |
-| `ARKIV_NODE_URL` | Alternative way to set node URL | No |
+| `ARKIV_NODE_URL` | Arkiv node RPC URL | No (defaults to Kaolin testnet) |
 
 ### Command Line Options
 
@@ -66,45 +59,65 @@ Query entities from an Arkiv database chain.
 
 | Parameter | Type | Description | Default |
 |-----------|------|-------------|---------|
-| `predicates` | string | JSON string of query predicates | - |
-| `ownedBy` | string | Filter by owner address (0x...) | - |
-| `createdBy` | string | Filter by creator address (0x...) | - |
-| `limit` | number | Maximum number of entities to return | - |
-| `cursor` | string | Cursor for pagination | - |
+| `filter` | string | Filter expression (see syntax below) | `$all` |
+| `limit` | number | Maximum number of entities to return (max 200) | - |
+| `cursor` | string | Pagination cursor from a previous response | - |
 | `withAttributes` | boolean | Include attributes in results | true |
-| `withMetadata` | boolean | Include metadata in results | true |
-| `withPayload` | boolean | Include payload in results (base64) | true |
-| `validAtBlock` | number | Query state at specific block | - |
+| `withMetadata` | boolean | Include metadata (owner, creator, expiry) in results | true |
+| `withPayload` | boolean | Include payload in results (base64 encoded) | true |
+| `validAtBlock` | number | Query state at a specific block number | - |
 
-#### Example Predicates
+#### Filter Syntax
 
-```json
-// Simple equality
-[{"type": "eq", "key": "category", "value": "documentation"}]
+The `filter` parameter uses the `arkiv_query` expression language:
 
-// And combination
-[{"type": "and", "predicates": [
-  {"type": "eq", "key": "category", "value": "documentation"},
-  {"type": "eq", "key": "status", "value": "active"}
-]}]
+| Operator | Description | Example |
+|----------|-------------|---------|
+| `=` | Equality | `status = "active"` |
+| `!=` | Not equal | `status != "deleted"` |
+| `>`, `>=`, `<`, `<=` | Numeric range | `score > 100` |
+| `&&` | Logical AND | `type = "post" && score > 50` |
+| `\|\|` | Logical OR | `status = "active" \|\| status = "pending"` |
+| `!` | Negation | `!(status = "deleted")` |
+| `~` | Glob match | `name ~ "test*"` |
+| `!~` | Negated glob | `name !~ "draft*"` |
 
-// Or combination
-[{"type": "or", "predicates": [
-  {"type": "eq", "key": "category", "value": "documentation"},
-  {"type": "eq", "key": "category", "value": "tutorial"}
-]}]
+**Synthetic attributes** (prefixed with `$`):
 
-// Range query
-[{"type": "gte", "key": "price", "value": 100}]
+| Attribute | Description |
+|-----------|-------------|
+| `$all` | Match all entities |
+| `$owner` | Current owner address |
+| `$creator` | Original creator address (immutable) |
+| `$key` | Entity key |
 
-// Nested
-[{"type": "and", "predicates": [
-  {"type": "eq", "key": "category", "value": "documentation"},
-  {"type": "or", "predicates": [
-    {"type": "eq", "key": "status", "value": "active"},
-    {"type": "eq", "key": "status", "value": "archived"}
-  ]}
-]}]
+#### Filter Examples
+
+```
+# All entities
+$all
+
+# By entity key
+$key = "0xabc123..."
+
+# By owner or creator
+$owner = "0x1234567890abcdef..."
+$creator = "0x1234567890abcdef..."
+
+# Attribute equality
+status = "active"
+type = "post"
+
+# Numeric range
+score > 100
+price >= 50 && price <= 200
+
+# Compound
+project = "myapp" && type = "post" && score > 10
+
+# Glob matching
+name ~ "draft*"
+!(status = "deleted")
 ```
 
 #### Response Format
@@ -116,28 +129,30 @@ Query entities from an Arkiv database chain.
       "key": "0x...",
       "owner": "0x...",
       "creator": "0x...",
-      "createdAt": "123456",
-      "lastUpdatedAt": "123456",
-      "expiresAt": "123456",
+      "createdAtBlock": "12345",
+      "lastModifiedAtBlock": "12350",
+      "expiresAtBlock": "99999",
       "contentType": "application/json",
-      "payload": "base64-encoded-payload",
-      "attributes": {
-        "category": "documentation",
-        "version": "1.0"
-      }
+      "payload": "<base64-encoded bytes>",
+      "attributes": [
+        { "key": "type", "value": "post" },
+        { "key": "score", "value": 42 }
+      ]
     }
   ],
-  "hasNextPage": true,
-  "cursor": "next-page-cursor",
-  "count": 10
+  "cursor": "0x2a",
+  "blockNumber": "12350",
+  "count": 1
 }
 ```
+
+Paginate by passing the returned `cursor` back as the `cursor` parameter in the next call. When `cursor` is absent, there are no more results.
 
 ## Development
 
 The server uses:
-- [@arkiv-network/sdk](https://github.com/Arkiv-Network/arkiv-sdk-js) - Arkiv TypeScript SDK
-- [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk) - MCP Server SDK
+- [@arkiv-network/sdk](https://github.com/Arkiv-Network/arkiv-sdk-js) — Arkiv TypeScript SDK
+- [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk) — MCP Server SDK
 
 ### Project Structure
 

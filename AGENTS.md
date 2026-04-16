@@ -12,11 +12,10 @@ A query-only [Model Context Protocol](https://modelcontextprotocol.io/) server t
 arkiv-mcp/
 ├── src/index.ts       # Everything: server setup, tool definitions, query execution
 ├── package.json
-├── tsconfig.json
-└── .env.example
+└── tsconfig.json
 ```
 
-All logic lives in `src/index.ts`. No separate modules yet.
+All logic lives in `src/index.ts`. No separate modules.
 
 ## Build & Run
 
@@ -29,93 +28,81 @@ npm start            # Run compiled dist/index.js
 
 TypeScript target is ES2022, module system is ESNext, `"type": "module"` in package.json.
 
+## How Queries Work
+
+The `query_entities` tool accepts a `filter` string and passes it directly to `client.query()` from the SDK:
+
+```typescript
+const result = await client.query(args.filter ?? "$all", {
+  includeData: { attributes: true, payload: true, metadata: true },
+  resultsPerPage: args.limit,
+  cursor: args.cursor,
+  atBlock: args.validAtBlock !== undefined ? BigInt(args.validAtBlock) : undefined,
+});
+```
+
+`client.query()` sends the filter string as-is to the `arkiv_query` JSON-RPC method. No conversion layer. This is the same approach used by `data-explorer` (see `../data-explorer/components/explorer.tsx`).
+
+The filter syntax is documented in `references/api-reference.md` in the installed skill. Key points:
+- Operators: `=`, `!=`, `<`, `>`, `<=`, `>=`, `&&`, `||`, `!`, `~` (glob), `!~`
+- Synthetic attributes: `$all`, `$owner`, `$creator`, `$key`
+- String values are quoted: `status = "active"`
+- Numeric values are unquoted: `score > 100`
+
+## Entity Fields
+
+The `Entity` class from the SDK has these fields (not the old names):
+
+```typescript
+key: Hex
+owner: Hex | undefined
+creator: Hex | undefined
+createdAtBlock: bigint | undefined       // NOT createdAt
+lastModifiedAtBlock: bigint | undefined  // NOT lastUpdatedAt
+expiresAtBlock: bigint | undefined       // NOT expiresAt
+contentType: MimeType | undefined
+payload: Uint8Array | undefined
+attributes: Attribute[]
+```
+
+Payload is returned as base64. For JSON content, use `entity.toJson()` or `Buffer.from(entity.payload).toString()` then `JSON.parse`.
+
+## Pagination
+
+`client.query()` returns `{ entities, cursor, blockNumber }`. There is no `hasNextPage()` method on this return type (that only exists on the `buildQuery()` result). Pagination: if `cursor` is present in the response, pass it back as `cursor` in the next call.
+
 ## Known Issues / TODOs
 
-### 1. `parsePredicates` is broken — the most critical bug
+### 1. No `get_entity` tool
 
-`parsePredicates` returns plain `JSON.parse()` output (plain JS objects), then passes them directly to `query.where()`. The SDK's `.where()` expects actual predicate instances returned by SDK functions (`eq()`, `gt()`, etc.), not raw JSON. The imported predicate functions (`eq`, `neq`, `gt`, etc.) are never called anywhere.
+The SDK has `client.getEntity(key)` for fetching a single entity by key. Many workflows involve resolving a key from a query then fetching the full entity — add this tool.
 
-Two ways to fix:
+### 2. Payload is opaque base64
 
-**Option A — Convert JSON predicate tree to SDK calls (current README format):**
-```typescript
-// Recursively walk the JSON predicate tree and call SDK functions
-function buildPredicate(node: any) {
-  switch (node.type) {
-    case 'eq':  return eq(node.key, node.value);
-    case 'neq': return neq(node.key, node.value);
-    case 'gt':  return gt(node.key, node.value);
-    case 'gte': return gte(node.key, node.value);
-    case 'lt':  return lt(node.key, node.value);
-    case 'lte': return lte(node.key, node.value);
-    case 'and': return and(...node.predicates.map(buildPredicate));
-    case 'or':  return or(...node.predicates.map(buildPredicate));
-    case 'not': return not(buildPredicate(node.predicate));
-    default: throw new Error(`Unknown predicate type: ${node.type}`);
-  }
-}
-```
+For `application/json` content types, agents can't read the payload without decoding. Consider including a decoded `payloadJson` field when `contentType === "application/json"`.
 
-**Option B — Replace `predicates` with a raw `filter` string parameter:**
-The underlying `arkiv_query` RPC takes a filter expression string like `"type = \"note\" && status = \"active\""`. If the SDK's query builder exposes a `.rawFilter(string)` method, use that. This is simpler for AI agents to construct. Check the SDK surface for this option.
+### 3. stdout must stay clean
 
-### 2. Unused imports
-
-`ArkivRpcSchema` (imported from `@arkiv-network/sdk/types`) is never used. `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `and`, `or`, `not` are imported but not called (consequence of bug #1).
-
-### 3. Dead code in `initializeServer`
-
-```typescript
-const privateKey = process.env.ARKIV_PRIVATE_KEY;
-if (privateKey) {
-  console.log("Private key loaded from ARKIV_PRIVATE_KEY");
-}
-```
-
-This is a no-op and logs to stdout, which corrupts MCP stdio transport. Either remove it or log to stderr: `console.error(...)`.
-
-### 4. `getClient` cache logic is confusing
-
-```typescript
-if (!client || nodeUrl) { ... }
-```
-
-If `nodeUrl` is passed, it always creates a new client even if a cached one exists. The comment says "Get or create" but the behaviour is actually "always recreate if nodeUrl given". This is fine for current usage (called once at init) but will surprise future callers.
-
-### 5. Missing `get_entity` tool
-
-The SDK has `publicClient.getEntity(entityKey)` for fetching a single entity by key. Many real workflows — resolve a key from a query, then fetch the full entity — are blocked without this tool. Add it.
-
-### 6. Payload is base64 and opaque to agents
-
-The response returns `payload` as a base64-encoded string. For `application/json` content types, agents can't read it without decoding. Consider:
-- Auto-decoding JSON payloads: if `contentType === 'application/json'`, include a decoded `payloadJson` field alongside the base64 raw.
-- Or use `entity.toJson()` from the SDK when content type is JSON.
-
-### 7. No stdout logging from server code
-
-The MCP server communicates over stdio. Any `console.log()` in server code corrupts the protocol. Use `console.error()` for all debug/info output, or a file-based logger. Check all existing `console.log` calls.
+The MCP server communicates over stdio. Any `console.log()` in server code corrupts the transport. Always use `console.error()` for diagnostics.
 
 ## Architecture Decisions
 
-- **Query-only by design**: Only `createPublicClient` is used, no `createWalletClient`. This is intentional — the MCP server is read-only. Keep it that way unless explicitly extending.
-- **Defaults to Kaolin testnet**: The default RPC is `kaolin.rpcUrls.default.http[0]` from the SDK chains config. Override via `--node-url` or `ARKIV_NODE_URL` env var.
-- **Single file**: `src/index.ts` handles everything. Acceptable for this scope. If adding more tools or predicate conversion logic, split into `src/query.ts` and `src/server.ts`.
+- **Query-only by design**: Only `createPublicClient` is used. No wallet, no writes. Keep it that way.
+- **Raw filter string**: The `filter` parameter maps 1:1 to the `arkiv_query` expression syntax. No intermediate JSON predicate format. This gives full operator coverage and stays in sync with the RPC without a conversion layer.
+- **Single file**: `src/index.ts` handles everything. If adding more tools, consider splitting into `src/tools/query.ts`, `src/tools/getEntity.ts`.
+- **Default chain**: Kaolin testnet via `kaolin.rpcUrls.default.http[0]` from the SDK. Override with `--node-url` or `ARKIV_NODE_URL`.
 
 ## Arkiv Concepts Relevant to This Code
 
-- **Entities** are the unit of data. Every entity has: `key` (unique identifier), `owner` (current controller, mutable), `creator` (original author, immutable), `payload` (raw bytes with a content type), `attributes` (typed key-value pairs for querying), and `expiresAt` (block number when it disappears).
-- **Attributes** are either string or numeric. Numeric attributes support range queries (`gt`, `lt`, etc.); string attributes only support equality and glob matching.
-- **The shared database is public**: All Arkiv data is visible to everyone. A `project` attribute should be used to namespace and filter entities per-app (see Best Practices #1 in the arkiv-best-practices skill).
-- **`$owner` vs `$creator`**: Use `.ownedBy()` for current ownership checks; use `.createdBy()` to verify data provenance (immutable, tamper-proof).
-- **Pagination**: `result.hasNextPage()` tells you if there's more data. The `cursor` from the response is passed back in the next query. `result.next()` is a convenience method that fetches the next page automatically.
+- **Entities** are the unit of data. Every entity has: `key`, `owner` (mutable), `creator` (immutable), `payload` (raw bytes), `contentType`, `attributes` (typed key-value for querying), and `expiresAtBlock`.
+- **Attributes** are either string or numeric. Numeric attributes support range queries; string attributes support equality and glob.
+- **The shared database is public**: All Arkiv data is visible to everyone. Callers should filter by a `project` attribute to scope queries to their app's data.
+- **`$owner` vs `$creator`**: `$owner` is the current controller (can change). `$creator` is immutable — use it to verify data came from a trusted source.
 
 ## Skill Reference
 
 The `arkiv-best-practices` skill is installed at `.agents/skills/arkiv-best-practices/`. Key files:
 - `SKILL.md` — Overview, core concepts, CRUD examples, all 14 best practices
-- `references/sdk-reference.md` — Full SDK API surface, all WalletClient/PublicClient methods, query builder API
+- `references/sdk-reference.md` — Full SDK API: all PublicClient/WalletClient methods, query builder, ExpirationTime helpers
 - `references/api-reference.md` — Raw `arkiv_query` JSON-RPC syntax, filter expression language, response format
-- `references/advanced-patterns.md` — Schema validation (zod/valibot), modeling list relationships
-
-Read these before making changes to query logic.
+- `references/advanced-patterns.md` — Schema validation, modeling list relationships
