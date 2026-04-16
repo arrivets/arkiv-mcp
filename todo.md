@@ -1,0 +1,2 @@
+- install arkiv skill
+- change api? do we need predicates?
