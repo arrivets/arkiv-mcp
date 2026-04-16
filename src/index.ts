@@ -2,49 +2,36 @@
 
 /**
  * Arkiv MCP Server
- * 
+ *
  * A Model Context Protocol server that exposes Arkiv database chain querying capabilities.
  * This server allows AI agents and applications to query entities from Arkiv chains.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { createPublicClient, http } from "@arkiv-network/sdk";
+import { CallToolRequest, CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createPublicClient, http, type Entity } from "@arkiv-network/sdk";
 import { kaolin } from "@arkiv-network/sdk/chains";
-import type { ArkivRpcSchema } from "@arkiv-network/sdk/types";
 
-// Import query predicates
-import { eq, neq, gt, gte, lt, lte, and, or, not } from "@arkiv-network/sdk/query";
-
-// Type for tool arguments
 interface QueryToolArgs {
-  /** The query predicates as a JSON string */
-  predicates?: string;
-  /** Filter by owner address */
-  ownedBy?: string;
-  /** Filter by creator address */
-  createdBy?: string;
+  /** Raw filter expression, e.g. 'status = "active" && score > 100' */
+  filter?: string;
   /** Limit the number of results */
   limit?: number;
-  /** Cursor for pagination */
+  /** Cursor for pagination (from a previous response) */
   cursor?: string;
   /** Include attributes in results */
   withAttributes?: boolean;
-  /** Include metadata in results */
+  /** Include metadata (owner, creator, expiry) in results */
   withMetadata?: boolean;
   /** Include payload in results */
   withPayload?: boolean;
-  /** Block number to query at */
+  /** Block number to query state at */
   validAtBlock?: number;
 }
 
-// Global client cache
 let client: ReturnType<typeof createPublicClient> | null = null;
 
-/**
- * Get or create the Arkiv public client
- */
 function getClient(nodeUrl?: string): ReturnType<typeof createPublicClient> {
   if (!client || nodeUrl) {
     const url = nodeUrl || process.env.ARKIV_NODE_URL || kaolin.rpcUrls.default.http[0];
@@ -56,155 +43,90 @@ function getClient(nodeUrl?: string): ReturnType<typeof createPublicClient> {
   return client;
 }
 
-/**
- * Parse predicates from JSON string
- */
-function parsePredicates(predicatesJson?: string) {
-  if (!predicatesJson) return [];
-  
-  try {
-    const parsed = JSON.parse(predicatesJson);
-    return parsed;
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Build a query from arguments and execute it
- */
 async function executeQuery(args: QueryToolArgs) {
-  const client = getClient();
-  
-  const query = client.buildQuery();
-  
-  // Apply predicates if provided
-  const predicates = parsePredicates(args.predicates);
-  if (predicates.length > 0) {
-    query.where(predicates);
-  }
-  
-  // Apply filters
-  if (args.ownedBy) {
-    query.ownedBy(args.ownedBy as `0x${string}`);
-  }
-  
-  if (args.createdBy) {
-    query.createdBy(args.createdBy as `0x${string}`);
-  }
-  
-  if (args.limit) {
-    query.limit(args.limit);
-  }
-  
-  if (args.cursor) {
-    query.cursor(args.cursor);
-  }
-  
-  if (args.validAtBlock) {
-    query.validAtBlock(BigInt(args.validAtBlock));
-  }
-  
-  // Configure what to return
-  if (args.withAttributes !== undefined) {
-    query.withAttributes(args.withAttributes);
-  } else {
-    query.withAttributes(true); // Default to including attributes
-  }
-  
-  if (args.withMetadata !== undefined) {
-    query.withMetadata(args.withMetadata);
-  } else {
-    query.withMetadata(true); // Default to including metadata
-  }
-  
-  if (args.withPayload !== undefined) {
-    query.withPayload(args.withPayload);
-  } else {
-    query.withPayload(true); // Default to including payload
-  }
-  
-  // Execute the query
-  const result = await query.fetch();
-  
+  const c = getClient();
+
+  const result = await c.query(args.filter ?? "$all", {
+    includeData: {
+      attributes: args.withAttributes ?? true,
+      payload: args.withPayload ?? true,
+      metadata: args.withMetadata ?? true,
+    },
+    resultsPerPage: args.limit,
+    cursor: args.cursor,
+    atBlock: args.validAtBlock !== undefined ? BigInt(args.validAtBlock) : undefined,
+  });
+
   return {
-    entities: result.entities.map(e => ({
+    entities: result.entities.map((e: Entity) => ({
       key: e.key,
       owner: e.owner,
       creator: e.creator,
-      createdAt: e.createdAt?.toString(),
-      lastUpdatedAt: e.lastUpdatedAt?.toString(),
-      expiresAt: e.expiresAt?.toString(),
+      createdAtBlock: e.createdAtBlock?.toString(),
+      lastModifiedAtBlock: e.lastModifiedAtBlock?.toString(),
+      expiresAtBlock: e.expiresAtBlock?.toString(),
       contentType: e.contentType,
-      payload: e.payload ? Buffer.from(e.payload).toString('base64') : null,
+      payload: e.payload ? Buffer.from(e.payload).toString("base64") : null,
       attributes: e.attributes || {},
     })),
-    hasNextPage: result.hasNextPage(),
     cursor: result.cursor,
+    blockNumber: result.blockNumber?.toString(),
     count: result.entities.length,
   };
 }
 
-/**
- * MCP Server implementation
- */
 const server = new Server(
-  {
-    name: "arkiv-mcp-server",
-    version: "1.0.0",
-  },
-  {
-    capabilities: {
-      tools: {},
-    },
-  }
+  { name: "arkiv-mcp-server", version: "1.0.0" },
+  { capabilities: { tools: {} } }
 );
 
-/**
- * List available tools
- */
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
     tools: [
       {
         name: "query_entities",
-        description: "Query entities from an Arkiv database chain. Supports filtering by predicates, owner, creator, and other criteria.",
+        description:
+          "Query entities from an Arkiv database chain using a filter expression. " +
+          "The filter uses a SQL-like syntax: comparisons (=, !=, <, >, <=, >=), " +
+          "logical operators (&& and ||), negation (!), and glob matching (~). " +
+          "Special attributes: $all (match everything), $owner (current owner address), " +
+          "$creator (original creator address, immutable), $key (entity key). " +
+          'Examples: \'$all\', \'status = "active"\', \'score > 100\', ' +
+          '\'project = "myapp" && status = "active"\', ' +
+          '\'$owner = "0x1234..."\', \'name ~ "test*"\'',
         inputSchema: {
           type: "object",
           properties: {
-            predicates: {
+            filter: {
               type: "string",
-              description: "JSON string of query predicates (eq, neq, gt, gte, lt, lte, and, or, not)",
-            },
-            ownedBy: {
-              type: "string",
-              description: "Filter by owner address (0x...)",
-            },
-            createdBy: {
-              type: "string",
-              description: "Filter by creator address (0x...)",
+              description:
+                'Filter expression. Defaults to "$all" if omitted. ' +
+                'Examples: \'status = "active"\', \'score > 100 && type = "post"\', ' +
+                '\'$owner = "0xAbc..."\', \'$creator = "0xDef..."\', \'name ~ "prefix*"\'',
             },
             limit: {
               type: "number",
-              description: "Maximum number of entities to return",
+              description: "Maximum number of entities to return (max 200)",
             },
             cursor: {
               type: "string",
-              description: "Cursor for pagination",
+              description: "Pagination cursor returned by a previous query",
             },
             withAttributes: {
               type: "boolean",
-              description: "Include attributes in results",
+              description: "Include attributes in results (default: true)",
               default: true,
             },
             withMetadata: {
               type: "boolean",
-              description: "Include metadata in results",
+              description:
+                "Include metadata (owner, creator, expiry) in results (default: true)",
               default: true,
             },
             withPayload: {
               type: "boolean",
-              description: "Include payload in results (base64 encoded)",
+              description:
+                "Include payload in results as base64 (default: true)",
               default: true,
             },
             validAtBlock: {
@@ -218,96 +140,74 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   };
 });
 
-/**
- * Query entities tool
- */
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest) => {
   const { name, arguments: args } = request.params;
-  
+
   if (name === "query_entities") {
     try {
       const result = await executeQuery(args as QueryToolArgs);
       return {
-        content: [{
-          type: "text",
-          text: JSON.stringify(result, null, 2),
-        }],
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
     } catch (error) {
       return {
-        content: [{
-          type: "text",
-          text: `Error executing query: ${error instanceof Error ? error.message : String(error)}`,
-        }],
+        content: [
+          {
+            type: "text",
+            text: `Error executing query: ${error instanceof Error ? error.message : String(error)}`,
+          },
+        ],
         isError: true,
       };
     }
   }
-  
+
   throw new Error(`Unknown tool: ${name}`);
 });
 
-/**
- * Initialize the server
- */
 async function initializeServer(nodeUrl?: string) {
-  // Initialize client with the specified URL
   getClient(nodeUrl);
-  
-  // Get private key from environment (not used for queries but available for future extensions)
-  const privateKey = process.env.ARKIV_PRIVATE_KEY;
-  if (privateKey) {
-    console.log("Private key loaded from ARKIV_PRIVATE_KEY");
-  }
-  
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 
-/**
- * Parse command line arguments
- */
 function parseArgs() {
   const args = process.argv.slice(2);
   const options: { nodeUrl?: string; help?: boolean } = {};
-  
+
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === '--node-url' && args[i + 1]) {
+    if (arg === "--node-url" && args[i + 1]) {
       options.nodeUrl = args[++i];
-    } else if (arg === '--help' || arg === '-h') {
+    } else if (arg === "--help" || arg === "-h") {
       options.help = true;
     }
   }
-  
+
   return options;
 }
 
-/**
- * Main entry point
- */
 const args = parseArgs();
 
 if (args.help) {
-  console.log(`
+  process.stdout.write(`
 Arkiv MCP Server
 
 Usage: arkiv-mcp [options]
 
 Options:
   --node-url <url>    Arkiv node URL (default: ${kaolin.rpcUrls.default.http[0]})
-  
+
 Environment Variables:
-  ARKIV_PRIVATE_KEY   Private key for future write operations (not used for queries)
-  ARKIV_NODE_URL      Alternative way to set node URL
+  ARKIV_NODE_URL      Arkiv node RPC URL
 
 Description:
-  Exposes a single tool 'query_entities' for querying Arkiv database chains.
+  Exposes a 'query_entities' tool for querying Arkiv database chains.
+  Filters use a SQL-like expression syntax, e.g. 'status = "active" && score > 100'.
 `);
   process.exit(0);
 }
 
-// Start the server
 initializeServer(args.nodeUrl).catch((error) => {
   console.error("Server error:", error);
   process.exit(1);
