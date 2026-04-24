@@ -2,6 +2,50 @@
 
 A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that exposes Arkiv database chain querying capabilities to AI agents and applications.
 
+## Quick Start
+
+**1. Build**
+
+```bash
+cd arkiv-mcp
+npm install
+npm run build
+```
+
+**2. Add to Claude Code**
+
+Run this from the `arkiv-mcp` directory:
+
+```bash
+claude mcp add arkiv -- node $(pwd)/dist/index.js
+```
+
+Or add it manually to `~/.claude/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "arkiv": {
+      "command": "node",
+      "args": ["/absolute/path/to/arkiv-mcp/dist/index.js"]
+    }
+  }
+}
+```
+
+For Claude Desktop, add the same block to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows).
+
+**3. Query the Kaolin testnet**
+
+Once connected, the `query_entities` tool is available. Example prompts:
+
+- "Query all entities on Arkiv"
+- "Find all Arkiv entities where `type = "post"` and `score > 10`"
+- "Show me entities owned by `0x1234...` on the Arkiv testnet"
+- "Get the first 5 entities matching `status = "active"`, then paginate"
+
+---
+
 ## Features
 
 - Query entities from Arkiv database chains using a SQL-like filter expression

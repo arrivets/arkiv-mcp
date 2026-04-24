@@ -9,12 +9,17 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts"
   },
-  "keywords": ["arkiv", "mcp", "model-context-protocol", "database"],
+  "keywords": [
+    "arkiv",
+    "mcp",
+    "model-context-protocol",
+    "database"
+  ],
   "author": "",
   "license": "MIT",
   "dependencies": {
     "@arkiv-network/sdk": "^0.6.0",
-    "@modelcontextprotocol/sdk": "^0.5.0",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "viem": "^2.0.0"
   },
   "devDependencies": {
